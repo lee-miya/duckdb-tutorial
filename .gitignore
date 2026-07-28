@@ -1,0 +1,25 @@
+# Local / secrets
+.env
+*.duckdb
+*.duckdb.wal
+*.tmp/
+data/tmp/
+data/raw/
+data/parquet/
+.firecrawl/
+
+# Python / uv
+__pycache__/
+.venv/
+venv/
+*.pyc
+
+# Local agent memory (do not commit)
+AGENTS.md
+
+# Cursor local (keep rules tracked if present under rules/)
+.cursor/*.log
+
+# OS
+Thumbs.db
+Desktop.ini
