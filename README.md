@@ -9,6 +9,7 @@
 | 最大能查多少？ | 交互舒适约 **压缩后 20–40GB**；Out-of-core 选择性查询可到 **百 GB～1TB+**；盘上限约 **3TB** 可用空间 |
 | 10GB + `LIKE '%x%'` 慢？ | **正常**：中间模糊匹配无法走 ART；先调优全表扫，再上 **Bloom N-gram 过滤**，要亚秒则上外部搜索引擎 |
 | 20GB≈3s / 40GB≈10s | **预期近线性**；多 Parquet 拆分不能少扫字节，明显加速请上 Bloom / 外部搜索 |
+| 目标约 **1TB** 模糊查 | DuckDB 裸扫约**数分钟级**，交互请走 **外部搜索引擎**；见子串文档 §7 |
 | 行长 &lt;500～2000 | 见 [docs/duckdb-substring-like-optimization.md](docs/duckdb-substring-like-optimization.md) |
 | 推荐做法 | `read_csv` 批量导入 → Parquet → `contains`+`LIMIT`/`count` → Bloom →（可选）倒排 |
 | 大文件转 UTF-8 OOM | 用 `10_convert_to_utf8.py` / `Convert-ToUtf8.ps1` 流式转码，或 `read_csv(encoding:=...)` |
