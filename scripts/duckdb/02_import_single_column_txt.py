@@ -41,6 +41,24 @@ def main() -> None:
         help="Field delimiter. For one-value-per-line TXT with no commas, keep default ','. "
         "If values contain commas, use a char that never appears (e.g. \\x1f).",
     )
+    parser.add_argument(
+        "--encoding",
+        default=None,
+        help="Source file encoding for read_csv (e.g. utf-8, gbk). "
+        "Requires DuckDB encodings extension for many non-UTF8 codecs. "
+        "Prefer converting with 10_convert_to_utf8.py for huge dirty files.",
+    )
+    parser.add_argument(
+        "--ignore-errors",
+        action="store_true",
+        help="Skip malformed rows (newline/quote/cast issues) instead of aborting",
+    )
+    parser.add_argument(
+        "--strict-mode",
+        choices=("true", "false"),
+        default="false",
+        help="DuckDB CSV strict_mode (default: false; more tolerant of dirty TXT)",
+    )
     parser.add_argument("--no-parquet", action="store_true", help="Skip Parquet export")
     parser.add_argument("--create-index", action="store_true", help="Create equality index on line")
     args = parser.parse_args()
@@ -67,8 +85,26 @@ def main() -> None:
     delim_lit = delim_sql.replace("'", "''")
     t0 = time.perf_counter()
 
+    if args.encoding:
+        # Optional: INSTALL/LOAD encodings for non-UTF8 (no-op if already present).
+        try:
+            con.execute("INSTALL encodings")
+            con.execute("LOAD encodings")
+        except Exception as ex:
+            print(f"note: encodings extension not loaded ({ex}); utf-8 usually needs no extension")
+
     con.execute(f"DROP TABLE IF EXISTS {args.table}")
-    # One physical line -> one VARCHAR. Delimiter must not appear inside values.
+    # One physical line -> one VARCHAR. Prefer read_csv over COPY for dirty TXT
+    # (encoding / ignore_errors / strict_mode / max_line_size).
+    extra = []
+    if args.encoding:
+        enc = args.encoding.replace("'", "''")
+        extra.append(f"encoding := '{enc}'")
+    if args.ignore_errors:
+        extra.append("ignore_errors := true")
+    extra.append(f"strict_mode := {args.strict_mode}")
+    extra_sql = (",\n            " + ",\n            ".join(extra)) if extra else ""
+
     con.execute(
         f"""
         CREATE TABLE {args.table} AS
@@ -82,7 +118,7 @@ def main() -> None:
             escape := '',
             parallel := true,
             auto_detect := false,
-            max_line_size := {args.max_line_size}
+            max_line_size := {args.max_line_size}{extra_sql}
         )
         """
     )

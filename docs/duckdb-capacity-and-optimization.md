@@ -114,7 +114,8 @@ USE lab;
 推荐流水线：
 
 ```text
-单列 TXT  →  (可选切分为多文件)  →  DuckDB 批量 COPY/CTAS
+单列 TXT  →  (可选：流式转 UTF-8)  →  (可选切分为多文件)
+         →  DuckDB read_csv / CTAS
          →  CHECKPOINT
          →  导出 ZSTD Parquet（查询主路径）
          →  需要时再建 ART 索引（等值/前缀）
@@ -125,51 +126,59 @@ USE lab;
 - 列存 + 压缩 + 谓词/投影下推；过滤查询可少读大量数据。
 - 单列场景下，把「分析库」做成 **Parquet 湖 + DuckDB 直查** 往往比单一巨型 `.duckdb` 更灵活。
 
-### 3.2 正确导入（批量，禁止逐行 INSERT）
+### 3.2 `read_csv` vs `COPY`：该用哪个？
+
+| 能力 | `read_csv` / CTAS | `COPY ... FROM` |
+|------|-------------------|-----------------|
+| 显式列类型、跳过 sniff | ✅ `columns={...}` | 有限 |
+| `encoding=`（GBK 等） | ✅（常需 `INSTALL encodings`） | ❌ 文档标明 encoding 仅 read_csv |
+| `ignore_errors` / rejects | ✅ | 部分版本支持较弱 |
+| `strict_mode` | ✅ | 有对应选项但排错不如函数灵活 |
+| `max_line_size` | ✅ | ✅ |
+| 多文件列表一次导入 | ✅ | 需多次或 glob 视版本 |
+| 极干净、表已建好的追加 | 可用 | ✅ 很合适 |
+
+**结论（与你现场实践一致）：单列脏 TXT（换行异常、超长行、非严格 CSV）优先 `read_csv`。**  
+仓库脚本 `02_import_single_column_txt.py` 与 `sql/02_import_txt.sql` 已默认走这条路径。`COPY` 仅作干净文件的备选。
+
+脏数据常用开关：
+
+```sql
+FROM read_csv(
+  'D:/data/raw/data.txt',
+  header := false,
+  columns := {'line': 'VARCHAR'},
+  delim := ',',
+  quote := '',
+  escape := '',
+  parallel := true,
+  auto_detect := false,
+  strict_mode := false,
+  -- ignore_errors := true,   -- 跳过坏行；导入后务必核对 count
+  max_line_size := 10485760
+);
+```
+
+### 3.3 正确导入（批量，禁止逐行 INSERT）
 
 假设文件每行一个值、无表头、UTF-8：
 
 ```sql
 SET preserve_insertion_order = false;
 
-CREATE OR REPLACE TABLE raw_lines (
-    line VARCHAR
-);
-
--- 方式 A：COPY（表已存在时很快）
-COPY raw_lines FROM 'D:/data/raw/data.txt'
-    (DELIMITER '', HEADER false, QUOTE '', ESCAPE '', PARALLEL true);
-
--- 方式 B：CTAS + read_csv（可显式指定类型，跳过 sniff）
 CREATE OR REPLACE TABLE raw_lines AS
 SELECT line
 FROM read_csv(
     'D:/data/raw/data.txt',
-    header = false,
-    columns = {'line': 'VARCHAR'},
-    delim = '\n',          -- 若 sniff 异常，改用下面「无分隔单列」写法
-    parallel = true,
-    auto_detect = false,
-    sample_size = -1
-);
-```
-
-**更稳妥的「每行一整列」写法**（单列 TXT 推荐）：
-
-```sql
-CREATE OR REPLACE TABLE raw_lines AS
-SELECT line
-FROM read_csv(
-    'D:/data/raw/data.txt',
-    header = false,
-    columns = {'line': 'VARCHAR'},
-    delim = ',',           -- 行内不能出现该字符；无逗号的 token/哈希用 ',' 即可
-    quote = '',
-    escape = '',
-    parallel = true,
-    auto_detect = false,
-    ignore_errors = false,
-    max_line_size = 10485760  -- 单行最大 10MB，按实况调整
+    header := false,
+    columns := {'line': 'VARCHAR'},
+    delim := ',',           -- 行内不能出现该字符；无逗号的 token/哈希用 ',' 即可
+    quote := '',
+    escape := '',
+    parallel := true,
+    auto_detect := false,
+    strict_mode := false,
+    max_line_size := 10485760
 );
 ```
 
@@ -183,17 +192,45 @@ SELECT count(*) AS n, avg(length(line)) AS avg_len, max(length(line)) AS max_len
 FROM raw_lines;
 ```
 
-### 3.3 大文件并行小技巧
+### 3.4 大文件编码：UTF-8 与「内存不够」
+
+DuckDB 对 **UTF-8** 最顺；GBK/GB18030 等可以：
+
+1. **推荐：导入前流式转 UTF-8**（恒定内存，可处理几十 GB）  
+2. **或：不转码，用 `read_csv(..., encoding := 'gbk')`**（需 encodings 扩展；脏文件仍可能踩坑）
+
+**不要**用 PowerShell 整文件 `Get-Content | Set-Content`：会把整文件读进内存，几十 GB 必 OOM。
+
+```powershell
+# 1) 先探测可能编码
+uv run python scripts\duckdb\10_convert_to_utf8.py --input D:\duckdb_data\raw\big.txt --detect
+
+# 2) 流式转 UTF-8（默认按 gb18030 读；可改 --from gbk）
+uv run python scripts\duckdb\10_convert_to_utf8.py `
+  --input  D:\duckdb_data\raw\big.txt `
+  --from   gb18030 `
+  --output D:\duckdb_data\raw\big.utf8.txt
+
+# 备选：.NET 流式（系统 ANSI / GBK）
+.\scripts\duckdb\Convert-ToUtf8.ps1 `
+  -InputPath  D:\duckdb_data\raw\big.txt `
+  -OutputPath D:\duckdb_data\raw\big.utf8.txt `
+  -FromEncoding Default
+```
+
+磁盘要预留约 **源文件同等大小** 的输出空间；可先 `--detect`，再转码，最后删源文件或只保留 UTF-8。
+
+### 3.5 大文件并行小技巧
 
 | 技巧 | 做法 |
 |------|------|
-| 切分源文件 | 用 `split`/`PowerShell` 切成 8～16 个约 0.5～2 GB 的 TXT，再用 `read_csv(['a.txt','b.txt',...])` 一次导入，并行更好 |
+| 切分源文件 | `split_txt.py` 切成 8～16 个约 0.5～2 GB 的 TXT，再用 `read_csv([..])` 一次导入 |
 | 跳过类型推断 | `columns={...}` + `auto_detect=false` |
 | 关插入顺序 | `preserve_insertion_order=false` |
-| 压缩源文件 | 多个 `.gz` 往往比单个巨大未压缩文件更吃满 CPU（官方基准结论） |
-| 勿用 Python 逐行 insert | 用 `COPY` / `read_csv` / `CREATE TABLE AS` |
+| 压缩源文件 | 多个 `.gz` 往往比单个巨大未压缩文件更吃满 CPU |
+| 勿用 Python 逐行 insert | 用 `read_csv` / `COPY` / `CREATE TABLE AS` |
 
-### 3.4 导入后转为 Parquet（强烈推荐）
+### 3.6 导入后转为 Parquet（强烈推荐）
 
 ```sql
 COPY (
@@ -203,6 +240,18 @@ COPY (
 
 -- 之后查询可以直接：
 -- SELECT count(*) FROM 'D:/data/parquet/lines.parquet' WHERE line = 'exact';
+```
+
+多文件目录（便于并行与增量）：
+
+```sql
+COPY (SELECT line FROM raw_lines)
+TO 'D:/data/parquet/lines_parts'
+(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880, PER_THREAD_OUTPUT true);
+
+-- 查询：
+-- SELECT count(*) FROM read_parquet('D:/data/parquet/lines_parts/*.parquet')
+-- WHERE contains(line, 'keyword');
 ```
 
 Python 一键导入见：`scripts/duckdb/02_import_single_column_txt.py`。

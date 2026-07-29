@@ -8,8 +8,10 @@
 |------|------|
 | 最大能查多少？ | 交互舒适约 **压缩后 20–40GB**；Out-of-core 选择性查询可到 **百 GB～1TB+**；盘上限约 **3TB** 可用空间 |
 | 10GB + `LIKE '%x%'` 慢？ | **正常**：中间模糊匹配无法走 ART；先调优全表扫，再上 **Bloom N-gram 过滤**，要亚秒则上外部搜索引擎 |
+| 20GB≈3s / 40GB≈10s | **预期近线性**；多 Parquet 拆分不能少扫字节，明显加速请上 Bloom / 外部搜索 |
 | 行长 &lt;500～2000 | 见 [docs/duckdb-substring-like-optimization.md](docs/duckdb-substring-like-optimization.md) |
-| 推荐做法 | 批量导入 → Parquet/持久表 → `contains`+`LIMIT`/`count` → Bloom →（可选）倒排 |
+| 推荐做法 | `read_csv` 批量导入 → Parquet → `contains`+`LIMIT`/`count` → Bloom →（可选）倒排 |
+| 大文件转 UTF-8 OOM | 用 `10_convert_to_utf8.py` / `Convert-ToUtf8.ps1` 流式转码，或 `read_csv(encoding:=...)` |
 
 完整说明：
 
@@ -34,9 +36,15 @@ uv sync
 # 可选：生成样本并跑通基准（默认脚本参数可改）
 uv run python scripts\duckdb\05_benchmark.py --rows 1000000
 
-# 导入你的单列 TXT
+# 导入你的单列 TXT（推荐 read_csv；脏数据可加 --ignore-errors）
 $env:DUCKDB_DATA_ROOT = "D:\duckdb_data"   # 建议指到 NVMe 数据盘
 uv run python scripts\duckdb\02_import_single_column_txt.py --input "D:\duckdb_data\raw\data.txt"
+
+# 几十 GB 非 UTF-8：勿用 Get-Content 整文件转码（易 OOM），用流式脚本
+uv run python scripts\duckdb\10_convert_to_utf8.py --input D:\duckdb_data\raw\big.txt --detect
+uv run python scripts\duckdb\10_convert_to_utf8.py `
+  --input D:\duckdb_data\raw\big.txt --from gb18030 `
+  --output D:\duckdb_data\raw\big.utf8.txt
 
 # 等值 / 子串查询计时
 uv run python scripts\duckdb\04_query_examples.py --mode equality --value "某行完整内容"
